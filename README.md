@@ -1,4 +1,4 @@
-Project Title: eBPF Host Network Profiler
+# eBPF Host Network Profiler
 Team: Abrar Murtaza (abraram2), Sharvil Garg (sharvil2), Peter Lu (wenpeng6)
 
 ## Abstract
@@ -61,16 +61,16 @@ Other tools that are related to this project:
 
 
 
-2.8 What are the prior experiences you have with regards to solving the problem?
+### 2.8 What are the prior experiences you have with regards to solving the problem?
 
 Members of this group have backgrounds in system, security, and networking. We’ve previously taken related courses like (CS438 computer networking) and have experience working on Linux kernel modules. This gives us sufficient background in working with Linux host network stack.
 
-2.9 What are the risks to carry out this project (e.g., in terms of time)?
+### 2.9 What are the risks to carry out this project (e.g., in terms of time)?
 
 Some events can be hard to prove causally, need to think of how to report information back to the user
 Overhead risks if conditional sampling is being triggered too often, need to think of rate limiting, especially under heavy loads.
 
-2.10 What are the resources (e.g., hardware, human subjects, etc) you would need?
+### 2.10 What are the resources (e.g., hardware, human subjects, etc) you would need?
 
 1-2 Linux servers (machines) with root access
 Traffic generator
