@@ -15,6 +15,8 @@ cmake ..
 make
 ```
 
+-----
+
 ## Abstract
 
 Current network profiling tools (traceroute, mtr) trace packet latency but often do not explain the underlying “why” of tail latency events. Our project aims to build an eBPF-based tool that correlates packet delay with system events like cache misses and context switches in real-time. We want to design and implement a conditional snapshot mechanism that queries hardware counters when there’s high latency events, such that we can provide real-time root-cause analysis for network jitter while keeping a negligible system overhead.
