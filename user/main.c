@@ -1,6 +1,7 @@
 #include <bpf/libbpf.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -10,6 +11,10 @@
 static volatile sig_atomic_t stop;
 
 static void on_sigint(int signo) { stop = 1; }
+
+/* ── configurable threshold (ns) ─────────────────────────────────── */
+
+static __u64 threshold_ns = 10000; /* default 10 us */
 
 /* ── stage enum → string ─────────────────────────────────────────── */
 
@@ -62,6 +67,66 @@ static void skb_clear(struct skb_record *rec) {
   memset(rec, 0, sizeof(*rec));
 }
 
+/* ── sched event circular buffer (flight recorder lookback) ──────── */
+
+static struct sched_record sched_buf[SCHED_BUF_CAPACITY];
+static unsigned int sched_head;
+
+static void sched_buf_push(const struct sched_event *e) {
+  struct sched_record *r = &sched_buf[sched_head % SCHED_BUF_CAPACITY];
+  r->ts_ns = e->ts_ns;
+  r->cpu = e->cpu;
+  r->prev_pid = e->prev_pid;
+  r->next_pid = e->next_pid;
+  memcpy(r->prev_comm, e->prev_comm, TASK_COMM_LEN);
+  memcpy(r->next_comm, e->next_comm, TASK_COMM_LEN);
+  sched_head++;
+}
+
+/* Search the flight recorder for context switches on `cpu` whose
+ * timestamp falls within [ts_start, ts_end].  Print an alert with
+ * every matching switch. */
+static void check_preemption(__u32 cpu, __u64 ts_start, __u64 ts_end,
+                             __u64 skb_addr, __u64 total_ns, __u64 ip_tcp,
+                             __u64 tcp_dorcv) {
+  unsigned int oldest =
+      sched_head > SCHED_BUF_CAPACITY ? sched_head - SCHED_BUF_CAPACITY : 0;
+  int found = 0;
+
+  for (unsigned int i = oldest; i < sched_head; i++) {
+    const struct sched_record *r = &sched_buf[i % SCHED_BUF_CAPACITY];
+    if (r->cpu != cpu)
+      continue;
+    if (r->ts_ns < ts_start || r->ts_ns > ts_end)
+      continue;
+
+    if (!found) {
+      printf("\n  *** ALERT ***  high latency detected\n"
+             "  skb=0x%llx  cpu=%u  total=%lluns (threshold: %lluns)\n"
+             "  breakdown:  ip->tcp %lluns | tcp->do_rcv %lluns\n"
+             "  context switches on cpu %u during "
+             "[ip_rcv .. tcp_v4_do_rcv]:\n",
+             (unsigned long long)skb_addr, cpu, (unsigned long long)total_ns,
+             (unsigned long long)threshold_ns, (unsigned long long)ip_tcp,
+             (unsigned long long)tcp_dorcv, cpu);
+      found = 1;
+    }
+
+    __u64 offset = r->ts_ns - ts_start;
+    printf("    +%-12lluns  %s(%u) -> %s(%u)\n", (unsigned long long)offset,
+           r->prev_comm, r->prev_pid, r->next_comm, r->next_pid);
+  }
+
+  if (!found) {
+    printf("\n  *** ALERT ***  high latency %lluns on cpu=%u skb=0x%llx "
+           "(threshold: %lluns) — no context switches found in window\n",
+           (unsigned long long)total_ns, cpu, (unsigned long long)skb_addr,
+           (unsigned long long)threshold_ns);
+  }
+
+  printf("\n");
+}
+
 /* ── event callbacks ─────────────────────────────────────────────── */
 
 static int handle_packet_event(void *ctx, void *data, size_t len) {
@@ -88,10 +153,16 @@ static int handle_packet_event(void *ctx, void *data, size_t len) {
       __u64 tcp_dorcv =
           rec->ts[STAGE_TCP_V4_DO_RCV] - rec->ts[STAGE_TCP_V4_RCV];
       __u64 total = rec->ts[STAGE_TCP_V4_DO_RCV] - rec->ts[STAGE_IP_RCV];
+
       printf("        => LATENCY skb=0x%llx  ip->tcp %lluns  "
              "tcp->do_rcv %lluns  total %lluns\n",
              (unsigned long long)e->skb_addr, (unsigned long long)ip_tcp,
              (unsigned long long)tcp_dorcv, (unsigned long long)total);
+
+      if (total > threshold_ns)
+        check_preemption(rec->cpu, rec->ts[STAGE_IP_RCV],
+                         rec->ts[STAGE_TCP_V4_DO_RCV], e->skb_addr, total,
+                         ip_tcp, tcp_dorcv);
     }
     skb_clear(rec);
   }
@@ -104,6 +175,8 @@ static int handle_sched_event(void *ctx, void *data, size_t len) {
     return -1;
   const struct sched_event *e = data;
 
+  sched_buf_push(e);
+
   printf("[SCHED] ts=%-20llu cpu=%-2u %s(%u) -> %s(%u)\n",
          (unsigned long long)e->ts_ns, e->cpu, e->prev_comm, e->prev_pid,
          e->next_comm, e->next_pid);
@@ -113,10 +186,22 @@ static int handle_sched_event(void *ctx, void *data, size_t len) {
 
 /* ── main ────────────────────────────────────────────────────────── */
 
-int main(void) {
+int main(int argc, char *argv[]) {
   struct trace_bpf *skel;
   struct ring_buffer *rb = NULL;
-  int err;
+  int err, opt;
+
+  while ((opt = getopt(argc, argv, "t:h")) != -1) {
+    switch (opt) {
+    case 't':
+      threshold_ns = strtoull(optarg, NULL, 10);
+      break;
+    default:
+      fprintf(stderr, "usage: %s [-t threshold_ns]\n", argv[0]);
+      fprintf(stderr, "  -t  latency threshold in ns (default: 10000)\n");
+      return opt == 'h' ? 0 : 1;
+    }
+  }
 
   signal(SIGINT, on_sigint);
   signal(SIGTERM, on_sigint);
@@ -152,7 +237,8 @@ int main(void) {
     return 1;
   }
 
-  printf("tracing... hit Ctrl-C to stop\n");
+  printf("tracing (threshold=%llu ns)... hit Ctrl-C to stop\n",
+         (unsigned long long)threshold_ns);
 
   while (!stop) {
     err = ring_buffer__poll(rb, 100);

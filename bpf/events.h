@@ -29,4 +29,15 @@ struct sched_event {
   char next_comm[TASK_COMM_LEN];
 };
 
+#define SCHED_BUF_CAPACITY 8192
+
+struct sched_record {
+  __u64 ts_ns;
+  __u32 cpu;
+  __u32 prev_pid;
+  __u32 next_pid;
+  char prev_comm[TASK_COMM_LEN];
+  char next_comm[TASK_COMM_LEN];
+};
+
 #endif
