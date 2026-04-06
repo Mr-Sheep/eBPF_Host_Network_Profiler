@@ -39,3 +39,8 @@ target_include_directories(trace PRIVATE
 )
 
 target_link_libraries(trace PRIVATE bpf elf z)
+
+# ── test / benchmark binaries ──────────────────────────────────────
+add_executable(tcp_echo_server tests/tcp_echo_server.c)
+add_executable(tcp_flood_client tests/tcp_flood_client.c)
+add_executable(noise tests/noise.c)
