@@ -4,8 +4,10 @@
 // #include <linux/types.h>
 
 enum stage_id {
+  STAGE_IP_RCV = 0,
   STAGE_TCP_V4_RCV = 1,
-  // todo: add MORE HERE
+  STAGE_TCP_V4_DO_RCV = 2,
+  NUM_STAGES = 3,
 };
 
 struct packet_event {
@@ -14,6 +16,17 @@ struct packet_event {
   __u32 pid;
   __u32 stage;
   __u64 skb_addr;
+};
+
+#define TASK_COMM_LEN 16
+
+struct sched_event {
+  __u64 ts_ns;
+  __u32 cpu;
+  __u32 prev_pid;
+  __u32 next_pid;
+  char prev_comm[TASK_COMM_LEN];
+  char next_comm[TASK_COMM_LEN];
 };
 
 #endif
