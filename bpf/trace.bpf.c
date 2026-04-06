@@ -4,6 +4,8 @@
 
 #include "events.h"
 
+char LICENSE[] SEC("license") = "GPL";
+
 /* ── ring buffers ────────────────────────────────────────────────── */
 
 struct {

@@ -65,6 +65,8 @@ static void skb_clear(struct skb_record *rec) {
 /* ── event callbacks ─────────────────────────────────────────────── */
 
 static int handle_packet_event(void *ctx, void *data, size_t len) {
+  if (stop)
+    return -1; /* abort ring_buffer__poll */
   const struct packet_event *e = data;
 
   printf("[PKT]   ts=%-20llu cpu=%-2u pid=%-6u stage=%-16s skb=0x%llx\n",
@@ -98,6 +100,8 @@ static int handle_packet_event(void *ctx, void *data, size_t len) {
 }
 
 static int handle_sched_event(void *ctx, void *data, size_t len) {
+  if (stop)
+    return -1;
   const struct sched_event *e = data;
 
   printf("[SCHED] ts=%-20llu cpu=%-2u %s(%u) -> %s(%u)\n",
