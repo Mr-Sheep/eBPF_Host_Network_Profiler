@@ -22,8 +22,14 @@ static void on_signal(int sig) { stop = 1; }
 int main(int argc, char *argv[]) {
   int port = argc > 1 ? atoi(argv[1]) : DEFAULT_PORT;
 
-  signal(SIGINT, on_signal);
-  signal(SIGTERM, on_signal);
+  /* Must NOT set SA_RESTART — accept()/recv() need to return EINTR
+     so the while(!stop) check runs after a signal. */
+  struct sigaction sa;
+  sa.sa_handler = on_signal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  sigaction(SIGINT, &sa, NULL);
+  sigaction(SIGTERM, &sa, NULL);
 
   int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd < 0) {
