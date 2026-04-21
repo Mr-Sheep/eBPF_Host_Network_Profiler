@@ -33,6 +33,7 @@ static __always_inline void emit_packet_event(struct sk_buff *skb,
   e->pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
   e->stage = stage;
   e->skb_addr = (__u64)skb;
+  bpf_get_current_comm(e->comm, sizeof(e->comm));
 
   bpf_ringbuf_submit(e, 0);
 }

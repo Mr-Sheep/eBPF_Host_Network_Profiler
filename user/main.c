@@ -44,6 +44,7 @@ struct skb_record {
   __u64 ts[NUM_STAGES];
   __u32 pid;
   __u32 cpu;
+  char comm[TASK_COMM_LEN];
 };
 
 static struct skb_record skb_table[SKB_TABLE_SIZE];
@@ -105,9 +106,9 @@ __attribute__((format(printf, 1, 2))) static void alert_printf(const char *fmt,
 /* Search the flight recorder for context switches across ALL cpus whose
  * timestamp falls within [ts_start, ts_end].  Print an alert with
  * every matching switch. */
-static void check_preemption(__u32 cpu, __u64 ts_start, __u64 ts_end,
-                             __u64 skb_addr, __u64 total_ns, __u64 ip_tcp,
-                             __u64 tcp_dorcv) {
+static void check_preemption(__u32 cpu, const char *comm, __u64 ts_start,
+                             __u64 ts_end, __u64 skb_addr, __u64 total_ns,
+                             __u64 ip_tcp, __u64 tcp_dorcv) {
   unsigned int oldest =
       sched_head > SCHED_BUF_CAPACITY ? sched_head - SCHED_BUF_CAPACITY : 0;
   int found = 0;
@@ -119,8 +120,9 @@ static void check_preemption(__u32 cpu, __u64 ts_start, __u64 ts_end,
 
     if (!found) {
       alert_printf("\n  *** ALERT ***  high latency detected\n"
-                   "  skb=0x%llx  cpu=%u  total=%lluns (threshold: %lluns)\n",
-                   (unsigned long long)skb_addr, cpu,
+                   "  process=%s  skb=0x%llx  cpu=%u  total=%lluns "
+                   "(threshold: %lluns)\n",
+                   comm, (unsigned long long)skb_addr, cpu,
                    (unsigned long long)total_ns,
                    (unsigned long long)threshold_ns);
       if (ip_tcp)
@@ -142,10 +144,11 @@ static void check_preemption(__u32 cpu, __u64 ts_start, __u64 ts_end,
 
   if (!found) {
     alert_printf(
-        "\n  *** ALERT ***  high latency %lluns on cpu=%u skb=0x%llx "
-        "(threshold: %lluns) — no context switches found in window\n",
-        (unsigned long long)total_ns, cpu, (unsigned long long)skb_addr,
-        (unsigned long long)threshold_ns);
+        "\n  *** ALERT ***  high latency %lluns on process=%s cpu=%u "
+        "skb=0x%llx (threshold: %lluns) — no context switches found in "
+        "window\n",
+        (unsigned long long)total_ns, comm, cpu,
+        (unsigned long long)skb_addr, (unsigned long long)threshold_ns);
   }
 
   alert_printf("\n");
@@ -171,6 +174,7 @@ static int handle_packet_event(void *ctx, void *data, size_t len) {
   rec->ts[e->stage] = e->ts_ns;
   rec->pid = e->pid;
   rec->cpu = e->cpu;
+  memcpy(rec->comm, e->comm, TASK_COMM_LEN);
 
   /* last stage — compute latency from whatever earlier stages we saw */
   if (e->stage == STAGE_TCP_V4_DO_RCV && rec->ts[STAGE_TCP_V4_RCV]) {
@@ -200,8 +204,9 @@ static int handle_packet_event(void *ctx, void *data, size_t len) {
              (unsigned long long)e->skb_addr, (unsigned long long)tcp_dorcv);
 
     if (total > threshold_ns)
-      check_preemption(rec->cpu, window_start, rec->ts[STAGE_TCP_V4_DO_RCV],
-                       e->skb_addr, total, ip_tcp, tcp_dorcv);
+      check_preemption(rec->cpu, rec->comm, window_start,
+                       rec->ts[STAGE_TCP_V4_DO_RCV], e->skb_addr, total,
+                       ip_tcp, tcp_dorcv);
 
     skb_clear(rec);
   }
