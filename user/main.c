@@ -102,7 +102,7 @@ __attribute__((format(printf, 1, 2))) static void alert_printf(const char *fmt,
   }
 }
 
-/* Search the flight recorder for context switches on `cpu` whose
+/* Search the flight recorder for context switches across ALL cpus whose
  * timestamp falls within [ts_start, ts_end].  Print an alert with
  * every matching switch. */
 static void check_preemption(__u32 cpu, __u64 ts_start, __u64 ts_end,
@@ -114,8 +114,6 @@ static void check_preemption(__u32 cpu, __u64 ts_start, __u64 ts_end,
 
   for (unsigned int i = oldest; i < sched_head; i++) {
     const struct sched_record *r = &sched_buf[i % SCHED_BUF_CAPACITY];
-    if (r->cpu != cpu)
-      continue;
     if (r->ts_ns < ts_start || r->ts_ns > ts_end)
       continue;
 
@@ -132,14 +130,14 @@ static void check_preemption(__u32 cpu, __u64 ts_start, __u64 ts_end,
       else
         alert_printf("  breakdown:  tcp->do_rcv %lluns\n",
                      (unsigned long long)tcp_dorcv);
-      alert_printf("  context switches on cpu %u in latency window:\n", cpu);
+      alert_printf("  context switches in latency window:\n");
       found = 1;
     }
 
     __u64 offset = r->ts_ns - ts_start;
-    alert_printf("    +%-12lluns  %s(%u) -> %s(%u)\n",
-                 (unsigned long long)offset, r->prev_comm, r->prev_pid,
-                 r->next_comm, r->next_pid);
+    alert_printf("    +%-12lluns  [cpu%-2u]  %s(%u) -> %s(%u)\n",
+                 (unsigned long long)offset, r->cpu, r->prev_comm,
+                 r->prev_pid, r->next_comm, r->next_pid);
   }
 
   if (!found) {
