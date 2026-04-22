@@ -87,7 +87,7 @@ int BPF_PROG(handle_tcp_v4_do_rcv, struct sock *sk, struct sk_buff *skb) {
 /* ── socket owner hooks ─────────────────────────────────────────── */
 
 SEC("fexit/inet_csk_accept")
-int BPF_PROG(handle_accept, struct sock *sk, int flags, int *err, bool kern,
+int BPF_PROG(handle_accept, struct sock *sk, int flags,
              struct sock *ret) {
   if (!ret)
     return 0;
@@ -118,9 +118,18 @@ int BPF_PROG(handle_tcp_close, struct sock *sk, long timeout) {
 }
 
 /* ── scheduler hook (flight recorder) ──────────────────────────── */
+
+// skip switches that only involve the idle thread (swapper, pid 0).
+static __always_inline bool is_idle_switch(__u32 prev_pid, __u32 next_pid) {
+  return prev_pid == 0 || next_pid == 0;
+}
+
 SEC("tp_btf/sched_switch")
 int BPF_PROG(handle_sched_switch, bool preempt, struct task_struct *prev,
              struct task_struct *next) {
+  if (is_idle_switch(prev->pid, next->pid))
+    return 0;
+
   struct sched_event *e;
 
   e = bpf_ringbuf_reserve(&sched_events, sizeof(*e), 0);

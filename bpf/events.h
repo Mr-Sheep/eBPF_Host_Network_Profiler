@@ -30,7 +30,7 @@ struct sched_event {
   char next_comm[TASK_COMM_LEN];
 };
 
-#define SCHED_BUF_CAPACITY 8192
+#define SCHED_BUF_CAPACITY 65536
 
 struct sched_record {
   __u64 ts_ns;
