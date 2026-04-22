@@ -87,7 +87,7 @@ int BPF_PROG(handle_tcp_v4_do_rcv, struct sock *sk, struct sk_buff *skb) {
 /* ── socket owner hooks ─────────────────────────────────────────── */
 
 SEC("fexit/inet_csk_accept")
-int BPF_PROG(handle_accept, struct sock *sk, int flags,
+int BPF_PROG(handle_accept, struct sock *sk, void *arg,
              struct sock *ret) {
   if (!ret)
     return 0;
