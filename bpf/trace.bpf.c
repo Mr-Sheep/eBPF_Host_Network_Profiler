@@ -86,22 +86,10 @@ int BPF_PROG(handle_tcp_v4_do_rcv, struct sock *sk, struct sk_buff *skb) {
 
 /* ── socket owner hooks ─────────────────────────────────────────── */
 
-SEC("fexit/inet_csk_accept")
-int BPF_PROG(handle_accept, struct sock *sk, void *arg,
-             struct sock *ret) {
-  if (!ret)
+SEC("fentry/tcp_set_state")
+int BPF_PROG(handle_tcp_set_state, struct sock *sk, int state) {
+  if (state != 1)
     return 0;
-  __u64 key = (__u64)ret;
-  struct sock_owner val = {};
-  val.pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
-  bpf_get_current_comm(val.comm, sizeof(val.comm));
-  bpf_map_update_elem(&sock_owners, &key, &val, BPF_ANY);
-  return 0;
-}
-
-SEC("fentry/tcp_v4_connect")
-int BPF_PROG(handle_connect, struct sock *sk, struct sockaddr *uaddr,
-             int addr_len) {
   __u64 key = (__u64)sk;
   struct sock_owner val = {};
   val.pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
