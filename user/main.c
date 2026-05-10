@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../bpf/events.h"
@@ -20,6 +21,16 @@ static __u64 threshold_ns = 10000; /* default 10 us */
 static FILE *alert_log;            /* if set, alerts also go here */
 static int verbose;                /* -v: print every sched/irq event */
 static int print_packets;          /* -p: print every packet event */
+static unsigned long long alert_count; /* total high-latency alerts emitted */
+static __u64 tracer_start_ns;       /* monotonic tracer start time */
+
+
+static __u64 monotonic_time_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (__u64)ts.tv_sec * 1000000000ULL + (__u64)ts.tv_nsec;
+}
 
 /* ── stage enum → string ─────────────────────────────────────────── */
 
@@ -223,6 +234,8 @@ static void print_sched_window(const char *label, __u32 start_cpu,
 static void report_alert(const struct skb_record *rec, __u64 skb_addr,
                          __u64 total_ns, __u64 ip_tcp, __u64 tcp_dorcv) {
   const char *owner = rec->owner_known ? rec->owner_comm : "unknown";
+
+  alert_count++;
 
   alert_printf("\n  *** ALERT ***  high latency detected\n");
   if (rec->owner_known)
@@ -455,6 +468,8 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  tracer_start_ns = monotonic_time_ns();
+
   printf("tracing (threshold=%llu ns)... hit Ctrl-C to stop\n",
          (unsigned long long)threshold_ns);
 
@@ -465,6 +480,23 @@ int main(int argc, char *argv[]) {
       break;
     }
   }
+
+  __u64 tracer_end_ns = monotonic_time_ns();
+  double runtime_sec = 0.0;
+  double alert_rate = 0.0;
+  if (tracer_start_ns && tracer_end_ns > tracer_start_ns) {
+    runtime_sec = (double)(tracer_end_ns - tracer_start_ns) / 1000000000.0;
+    if (runtime_sec > 0.0)
+      alert_rate = (double)alert_count / runtime_sec;
+  }
+
+  alert_printf("\n--- tracer summary ---\n");
+  alert_printf("  threshold_ns: %llu\n", (unsigned long long)threshold_ns);
+  alert_printf("  runtime_sec: %.3f\n", runtime_sec);
+  alert_printf("  alerts emitted: %llu\n", alert_count);
+  alert_printf("  alert_rate_per_sec: %.3f\n", alert_rate);
+  if (alert_log)
+    fflush(alert_log);
 
   ring_buffer__free(rb);
   trace_bpf__destroy(skel);
