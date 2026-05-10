@@ -1,4 +1,5 @@
 #include <bpf/libbpf.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -17,7 +18,8 @@ static void on_sigint(int signo) { stop = 1; }
 
 static __u64 threshold_ns = 10000; /* default 10 us */
 static FILE *alert_log;            /* if set, alerts also go here */
-static int verbose;                /* -v: print every sched event  */
+static int verbose;                /* -v: print every sched/irq event */
+static int print_packets;          /* -p: print every packet event */
 
 /* ── stage enum → string ─────────────────────────────────────────── */
 
@@ -34,6 +36,10 @@ static const char *stage_name(__u32 stage) {
   }
 }
 
+static const char *irq_type_name(__u32 type) {
+  return type == IRQ_EVENT_ENTRY ? "entry" : "exit";
+}
+
 /* ── simple hash table to correlate skb across stages ────────────── */
 
 #define SKB_TABLE_SIZE 1024
@@ -42,9 +48,12 @@ static const char *stage_name(__u32 stage) {
 struct skb_record {
   __u64 skb_addr;
   __u64 ts[NUM_STAGES];
-  __u32 pid;
-  __u32 cpu;
-  char comm[TASK_COMM_LEN];
+  __u32 cpu[NUM_STAGES];
+  __u32 owner_pid;
+  __u32 current_pid;
+  __u32 owner_known;
+  char owner_comm[TASK_COMM_LEN];
+  char current_comm[TASK_COMM_LEN];
 };
 
 static struct skb_record skb_table[SKB_TABLE_SIZE];
@@ -87,6 +96,34 @@ static void sched_buf_push(const struct sched_event *e) {
   sched_head++;
 }
 
+/* ── irq event circular buffer (flight recorder lookback) ────────── */
+
+static struct irq_record irq_buf[IRQ_BUF_CAPACITY];
+static unsigned int irq_head;
+
+#define IRQ_NAME_CACHE_SIZE 1024
+static char irq_name_cache[IRQ_NAME_CACHE_SIZE][IRQ_NAME_LEN];
+
+static void irq_buf_push(const struct irq_event *e) {
+  struct irq_record *r = &irq_buf[irq_head % IRQ_BUF_CAPACITY];
+  r->ts_ns = e->ts_ns;
+  r->cpu = e->cpu;
+  r->irq = e->irq;
+  r->type = e->type;
+
+  if (e->name[0]) {
+    memcpy(r->name, e->name, IRQ_NAME_LEN);
+    if (e->irq < IRQ_NAME_CACHE_SIZE)
+      memcpy(irq_name_cache[e->irq], e->name, IRQ_NAME_LEN);
+  } else if (e->irq < IRQ_NAME_CACHE_SIZE && irq_name_cache[e->irq][0]) {
+    memcpy(r->name, irq_name_cache[e->irq], IRQ_NAME_LEN);
+  } else {
+    memset(r->name, 0, IRQ_NAME_LEN);
+  }
+
+  irq_head++;
+}
+
 /* Write a formatted string to stdout and, if open, the alert log. */
 __attribute__((format(printf, 1, 2))) static void alert_printf(const char *fmt,
                                                                ...) {
@@ -103,53 +140,133 @@ __attribute__((format(printf, 1, 2))) static void alert_printf(const char *fmt,
   }
 }
 
-/* Search the flight recorder for context switches across ALL cpus whose
- * timestamp falls within [ts_start, ts_end].  Print an alert with
- * every matching switch. */
-static void check_preemption(__u32 cpu, const char *comm, __u64 ts_start,
-                             __u64 ts_end, __u64 skb_addr, __u64 total_ns,
-                             __u64 ip_tcp, __u64 tcp_dorcv) {
+static void print_irq_window_one_cpu(const char *label, __u32 cpu,
+                                     __u64 ts_start, __u64 ts_end) {
+  unsigned int oldest =
+      irq_head > IRQ_BUF_CAPACITY ? irq_head - IRQ_BUF_CAPACITY : 0;
+  int found = 0;
+
+  alert_printf("  same-CPU IRQs during %s on cpu%u:\n", label, cpu);
+
+  for (unsigned int i = oldest; i < irq_head; i++) {
+    const struct irq_record *r = &irq_buf[i % IRQ_BUF_CAPACITY];
+    if (r->cpu != cpu || r->ts_ns < ts_start || r->ts_ns > ts_end)
+      continue;
+
+    __u64 offset = r->ts_ns - ts_start;
+    const char *name = r->name[0] ? r->name : "unknown";
+
+    alert_printf("    +%-12lluns  irq %-5s irq=%u name=%s\n",
+                 (unsigned long long)offset, irq_type_name(r->type), r->irq,
+                 name);
+    found = 1;
+  }
+
+  if (!found)
+    alert_printf("    none\n");
+}
+
+static void print_irq_window(const char *label, __u32 start_cpu, __u32 end_cpu,
+                             __u64 ts_start, __u64 ts_end) {
+  if (start_cpu == end_cpu) {
+    print_irq_window_one_cpu(label, start_cpu, ts_start, ts_end);
+    return;
+  }
+
+  alert_printf("  same-CPU IRQs during %s crossed cpu%u->cpu%u:\n", label,
+               start_cpu, end_cpu);
+  alert_printf("    interval crossed CPUs; direct same-CPU IRQ attribution is ambiguous\n");
+  print_irq_window_one_cpu(label, start_cpu, ts_start, ts_end);
+  print_irq_window_one_cpu(label, end_cpu, ts_start, ts_end);
+}
+
+static void print_sched_window_one_cpu(const char *label, __u32 cpu,
+                                       __u64 ts_start, __u64 ts_end) {
   unsigned int oldest =
       sched_head > SCHED_BUF_CAPACITY ? sched_head - SCHED_BUF_CAPACITY : 0;
   int found = 0;
 
+  alert_printf("  same-CPU context switches during %s on cpu%u:\n", label, cpu);
+
   for (unsigned int i = oldest; i < sched_head; i++) {
     const struct sched_record *r = &sched_buf[i % SCHED_BUF_CAPACITY];
-    if (r->ts_ns < ts_start || r->ts_ns > ts_end)
+    if (r->cpu != cpu || r->ts_ns < ts_start || r->ts_ns > ts_end)
       continue;
-
-    if (!found) {
-      alert_printf("\n  *** ALERT ***  high latency detected\n"
-                   "  process=%s  skb=0x%llx  cpu=%u  total=%lluns "
-                   "(threshold: %lluns)\n",
-                   comm, (unsigned long long)skb_addr, cpu,
-                   (unsigned long long)total_ns,
-                   (unsigned long long)threshold_ns);
-      if (ip_tcp)
-        alert_printf("  breakdown:  ip->tcp %lluns | tcp->do_rcv %lluns\n",
-                     (unsigned long long)ip_tcp,
-                     (unsigned long long)tcp_dorcv);
-      else
-        alert_printf("  breakdown:  tcp->do_rcv %lluns\n",
-                     (unsigned long long)tcp_dorcv);
-      alert_printf("  context switches in latency window:\n");
-      found = 1;
-    }
 
     __u64 offset = r->ts_ns - ts_start;
     alert_printf("    +%-12lluns  [cpu%-2u]  %s(%u) -> %s(%u)\n",
                  (unsigned long long)offset, r->cpu, r->prev_comm,
                  r->prev_pid, r->next_comm, r->next_pid);
+    found = 1;
   }
 
-  if (!found) {
-    alert_printf(
-        "\n  *** ALERT ***  high latency %lluns on process=%s cpu=%u "
-        "skb=0x%llx (threshold: %lluns) — no context switches found in "
-        "window\n",
-        (unsigned long long)total_ns, comm, cpu,
-        (unsigned long long)skb_addr, (unsigned long long)threshold_ns);
+  if (!found)
+    alert_printf("    none\n");
+}
+
+static void print_sched_window(const char *label, __u32 start_cpu,
+                               __u32 end_cpu, __u64 ts_start,
+                               __u64 ts_end) {
+  if (start_cpu == end_cpu) {
+    print_sched_window_one_cpu(label, start_cpu, ts_start, ts_end);
+    return;
   }
+
+  alert_printf("  same-CPU context switches during %s crossed cpu%u->cpu%u:\n",
+               label, start_cpu, end_cpu);
+  alert_printf("    interval crossed CPUs; direct same-CPU scheduler attribution is ambiguous\n");
+  print_sched_window_one_cpu(label, start_cpu, ts_start, ts_end);
+  print_sched_window_one_cpu(label, end_cpu, ts_start, ts_end);
+}
+
+/* Print packet alert and only include same-core hardware interrupts. */
+static void report_alert(const struct skb_record *rec, __u64 skb_addr,
+                         __u64 total_ns, __u64 ip_tcp, __u64 tcp_dorcv) {
+  const char *owner = rec->owner_known ? rec->owner_comm : "unknown";
+
+  alert_printf("\n  *** ALERT ***  high latency detected\n");
+  if (rec->owner_known)
+    alert_printf("  owner=%s(%u)  current_task=%s(%u)\n", owner,
+                 rec->owner_pid, rec->current_comm, rec->current_pid);
+  else
+    alert_printf("  owner=unknown  current_task=%s(%u)\n", rec->current_comm,
+                 rec->current_pid);
+
+  alert_printf("  skb=0x%llx  total=%lluns (threshold: %lluns)\n",
+               (unsigned long long)skb_addr, (unsigned long long)total_ns,
+               (unsigned long long)threshold_ns);
+
+  if (ip_tcp) {
+    alert_printf("  breakdown:  ip->tcp %lluns | tcp->do_rcv %lluns\n",
+                 (unsigned long long)ip_tcp,
+                 (unsigned long long)tcp_dorcv);
+    alert_printf("  stage CPUs: ip_rcv=%u | tcp_v4_rcv=%u | "
+                 "tcp_v4_do_rcv=%u\n",
+                 rec->cpu[STAGE_IP_RCV], rec->cpu[STAGE_TCP_V4_RCV],
+                 rec->cpu[STAGE_TCP_V4_DO_RCV]);
+  } else {
+    alert_printf("  breakdown:  tcp->do_rcv %lluns\n",
+                 (unsigned long long)tcp_dorcv);
+    alert_printf("  stage CPUs: tcp_v4_rcv=%u | tcp_v4_do_rcv=%u\n",
+                 rec->cpu[STAGE_TCP_V4_RCV], rec->cpu[STAGE_TCP_V4_DO_RCV]);
+  }
+
+  if (ip_tcp) {
+    print_irq_window("ip->tcp window", rec->cpu[STAGE_IP_RCV],
+                     rec->cpu[STAGE_TCP_V4_RCV], rec->ts[STAGE_IP_RCV],
+                     rec->ts[STAGE_TCP_V4_RCV]);
+    print_sched_window("ip->tcp window", rec->cpu[STAGE_IP_RCV],
+                       rec->cpu[STAGE_TCP_V4_RCV], rec->ts[STAGE_IP_RCV],
+                       rec->ts[STAGE_TCP_V4_RCV]);
+  }
+
+  print_irq_window("tcp->do_rcv window", rec->cpu[STAGE_TCP_V4_RCV],
+                   rec->cpu[STAGE_TCP_V4_DO_RCV], rec->ts[STAGE_TCP_V4_RCV],
+                   rec->ts[STAGE_TCP_V4_DO_RCV]);
+  print_sched_window("tcp->do_rcv window", rec->cpu[STAGE_TCP_V4_RCV],
+                     rec->cpu[STAGE_TCP_V4_DO_RCV],
+                     rec->ts[STAGE_TCP_V4_RCV],
+                     rec->ts[STAGE_TCP_V4_DO_RCV]);
 
   alert_printf("\n");
   if (alert_log)
@@ -163,18 +280,28 @@ static int handle_packet_event(void *ctx, void *data, size_t len) {
     return -1; /* abort ring_buffer__poll */
   const struct packet_event *e = data;
 
-  printf("[PKT]   ts=%-20llu cpu=%-2u pid=%-6u stage=%-16s skb=0x%llx\n",
-         (unsigned long long)e->ts_ns, e->cpu, e->pid, stage_name(e->stage),
-         (unsigned long long)e->skb_addr);
+  if (print_packets) {
+    const char *owner = e->owner_known ? e->owner_comm : "unknown";
+    printf("[PKT]   ts=%-20llu cpu=%-2u current=%s(%u) owner=%s",
+           (unsigned long long)e->ts_ns, e->cpu, e->current_comm,
+           e->current_pid, owner);
+    if (e->owner_known)
+      printf("(%u)", e->owner_pid);
+    printf(" stage=%-16s skb=0x%llx\n", stage_name(e->stage),
+           (unsigned long long)e->skb_addr);
+  }
 
   struct skb_record *rec = skb_find_or_create(e->skb_addr);
   if (!rec)
     return 0;
 
   rec->ts[e->stage] = e->ts_ns;
-  rec->pid = e->pid;
-  rec->cpu = e->cpu;
-  memcpy(rec->comm, e->comm, TASK_COMM_LEN);
+  rec->cpu[e->stage] = e->cpu;
+  rec->owner_pid = e->owner_pid;
+  rec->current_pid = e->current_pid;
+  rec->owner_known = e->owner_known;
+  memcpy(rec->owner_comm, e->owner_comm, TASK_COMM_LEN);
+  memcpy(rec->current_comm, e->current_comm, TASK_COMM_LEN);
 
   /* last stage — compute latency from whatever earlier stages we saw */
   if (e->stage == STAGE_TCP_V4_DO_RCV && rec->ts[STAGE_TCP_V4_RCV]) {
@@ -182,31 +309,28 @@ static int handle_packet_event(void *ctx, void *data, size_t len) {
         rec->ts[STAGE_TCP_V4_DO_RCV] - rec->ts[STAGE_TCP_V4_RCV];
     __u64 ip_tcp = 0;
     __u64 total;
-    __u64 window_start;
 
     if (rec->ts[STAGE_IP_RCV]) {
       ip_tcp = rec->ts[STAGE_TCP_V4_RCV] - rec->ts[STAGE_IP_RCV];
       total = rec->ts[STAGE_TCP_V4_DO_RCV] - rec->ts[STAGE_IP_RCV];
-      window_start = rec->ts[STAGE_IP_RCV];
     } else {
       /* ip_rcv not seen (common on loopback) — use tcp_v4_rcv as start */
       total = tcp_dorcv;
-      window_start = rec->ts[STAGE_TCP_V4_RCV];
     }
 
-    if (ip_tcp)
-      printf("        => LATENCY skb=0x%llx  ip->tcp %lluns  "
-             "tcp->do_rcv %lluns  total %lluns\n",
-             (unsigned long long)e->skb_addr, (unsigned long long)ip_tcp,
-             (unsigned long long)tcp_dorcv, (unsigned long long)total);
-    else
-      printf("        => LATENCY skb=0x%llx  tcp->do_rcv %lluns\n",
-             (unsigned long long)e->skb_addr, (unsigned long long)tcp_dorcv);
+    if (print_packets) {
+      if (ip_tcp)
+        printf("        => LATENCY skb=0x%llx  ip->tcp %lluns  "
+               "tcp->do_rcv %lluns  total %lluns\n",
+               (unsigned long long)e->skb_addr, (unsigned long long)ip_tcp,
+               (unsigned long long)tcp_dorcv, (unsigned long long)total);
+      else
+        printf("        => LATENCY skb=0x%llx  tcp->do_rcv %lluns\n",
+               (unsigned long long)e->skb_addr, (unsigned long long)tcp_dorcv);
+    }
 
     if (total > threshold_ns)
-      check_preemption(rec->cpu, rec->comm, window_start,
-                       rec->ts[STAGE_TCP_V4_DO_RCV], e->skb_addr, total,
-                       ip_tcp, tcp_dorcv);
+      report_alert(rec, e->skb_addr, total, ip_tcp, tcp_dorcv);
 
     skb_clear(rec);
   }
@@ -231,6 +355,27 @@ static int handle_sched_event(void *ctx, void *data, size_t len) {
   return 0;
 }
 
+static int handle_irq_event(void *ctx, void *data, size_t len) {
+  if (stop)
+    return -1;
+  const struct irq_event *e = data;
+
+  irq_buf_push(e);
+
+  if (verbose) {
+    const char *name = "unknown";
+    if (e->name[0])
+      name = e->name;
+    else if (e->irq < IRQ_NAME_CACHE_SIZE && irq_name_cache[e->irq][0])
+      name = irq_name_cache[e->irq];
+    printf("[IRQ]   ts=%-20llu cpu=%-2u irq=%-4u %-5s %s\n",
+           (unsigned long long)e->ts_ns, e->cpu, e->irq,
+           irq_type_name(e->type), name);
+  }
+
+  return 0;
+}
+
 /* ── main ────────────────────────────────────────────────────────── */
 
 int main(int argc, char *argv[]) {
@@ -238,7 +383,7 @@ int main(int argc, char *argv[]) {
   struct ring_buffer *rb = NULL;
   int err, opt;
 
-  while ((opt = getopt(argc, argv, "t:o:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "t:o:vph")) != -1) {
     switch (opt) {
     case 't':
       threshold_ns = strtoull(optarg, NULL, 10);
@@ -253,12 +398,16 @@ int main(int argc, char *argv[]) {
     case 'v':
       verbose = 1;
       break;
+    case 'p':
+      print_packets = 1;
+      break;
     default:
-      fprintf(stderr, "usage: %s [-t threshold_ns] [-o logfile] [-v]\n",
+      fprintf(stderr, "usage: %s [-t threshold_ns] [-o logfile] [-v] [-p]\n",
               argv[0]);
       fprintf(stderr, "  -t  latency threshold in ns (default: 10000)\n");
       fprintf(stderr, "  -o  append alerts to this file\n");
-      fprintf(stderr, "  -v  verbose: print every sched_switch event\n");
+      fprintf(stderr, "  -v  verbose: print every sched_switch and IRQ event\n");
+      fprintf(stderr, "  -p  print every packet event and latency summary\n");
       return opt == 'h' ? 0 : 1;
     }
   }
@@ -279,7 +428,7 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  /* single ring_buffer manager polling both maps */
+  /* single ring_buffer manager polling all maps */
   rb = ring_buffer__new(bpf_map__fd(skel->maps.events), handle_packet_event,
                         NULL, NULL);
   if (!rb) {
@@ -292,6 +441,15 @@ int main(int argc, char *argv[]) {
                          handle_sched_event, NULL);
   if (err) {
     fprintf(stderr, "failed to add sched ring buffer: %d\n", err);
+    ring_buffer__free(rb);
+    trace_bpf__destroy(skel);
+    return 1;
+  }
+
+  err = ring_buffer__add(rb, bpf_map__fd(skel->maps.irq_events),
+                         handle_irq_event, NULL);
+  if (err) {
+    fprintf(stderr, "failed to add irq ring buffer: %d\n", err);
     ring_buffer__free(rb);
     trace_bpf__destroy(skel);
     return 1;
